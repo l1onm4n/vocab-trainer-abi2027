@@ -649,6 +649,7 @@ function testMode(pool, setId, box) {
 
       const status = judgeStatus(input.value, w.englisch);
       results.push({ w, status });
+      if (user) saveStatuses([{ w, status }]); // sofort speichern, damit auch abgebrochene Tests zählen
       input.disabled = true;
 
       const text = status === 'gruen'
@@ -666,8 +667,6 @@ function testMode(pool, setId, box) {
   }
 
   function finishTest() {
-    if (user) saveStatuses(results);
-
     const groups = { rot: [], gelb: [], gruen: [] };
     results.forEach(r => groups[r.status].push(r.w));
     const retry = [...groups.rot, ...groups.gelb];
