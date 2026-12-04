@@ -288,6 +288,11 @@ summary:hover { color: var(--accent-hover); }
 
 /* ---------- Bedienung: Hinweise, Suche, Anmeldebereich ---------- */
 .intro { margin: 0 0 1rem; }
+.streak {
+  margin: 0 0 1rem;
+  font-size: 0.95rem;
+}
+.streak strong { color: var(--accent); font-weight: 650; }
 .hint {
   margin: 1rem 0 0;
   font-size: 0.85rem;

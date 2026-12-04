@@ -68,6 +68,7 @@ async function route() {
   renderUserbar();
   const parts = location.hash.replace(/^#/, '').split('/');
   try {
+    await loadTage();
     if (parts[0] === 'set' && parts[1]) return await viewSet(parts[1]);
     if (parts[0] === 'study' && parts[1] && parts[2]) return await viewStudy(parts[1], parts[2]);
     return await viewLists();
@@ -121,8 +122,11 @@ function bindAccount() {
 let verlaufMap = {};
 let verlaufWarned = false;
 
+function readJSON(key) {
+  try { return JSON.parse(localStorage.getItem(key) || '{}'); } catch { return {}; }
+}
 function readGast() {
-  try { return JSON.parse(localStorage.getItem(GAST_KEY) || '{}'); } catch { return {}; }
+  return readJSON(GAST_KEY);
 }
 function writeGast(obj) {
   localStorage.setItem(GAST_KEY, JSON.stringify(obj));
@@ -142,15 +146,73 @@ async function loadVerlauf(ids) {
   data.forEach(r => { verlaufMap[r.vokabel_id] = r; });
 }
 
-// Beim Anmelden: lokalen Verlauf in die Datenbank übernehmen (vorhandene Einträge bleiben erhalten)
+// Beim Anmelden: lokalen Verlauf und Lerntage in die Datenbank übernehmen (vorhandene Einträge bleiben erhalten)
 async function migrateGast() {
   const gast = readGast();
   const rows = Object.entries(gast).map(([vid, e]) => ({ ...e, vokabel_id: vid, user_id: user.id }));
-  if (!rows.length) return;
-  const { error } = await db.from('lernverlauf')
-    .upsert(rows, { onConflict: 'user_id,vokabel_id', ignoreDuplicates: true });
-  if (error) return console.warn('Gastverlauf nicht übernommen:', error.message);
+  if (rows.length) {
+    const { error } = await db.from('lernverlauf')
+      .upsert(rows, { onConflict: 'user_id,vokabel_id', ignoreDuplicates: true });
+    if (error) return console.warn('Gastverlauf nicht übernommen:', error.message);
+  }
+  const tage = readJSON(TAG_KEY);
+  const tagRows = Object.entries(tage).map(([tag, durchgaenge]) => ({ user_id: user.id, tag, durchgaenge }));
+  if (tagRows.length) {
+    const { error } = await db.from('lerntage')
+      .upsert(tagRows, { onConflict: 'user_id,tag', ignoreDuplicates: true });
+    if (error) return console.warn('Gasttage nicht übernommen:', error.message);
+  }
   localStorage.removeItem(GAST_KEY);
+  localStorage.removeItem(TAG_KEY);
+}
+
+// ---------- Lernserie: Tage in Folge mit mindestens einer Antwort ----------
+const TAG_KEY = 'vokabel-tage-gast';
+let tageMap = {};
+
+function keyOf(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function loadTage() {
+  tageMap = {};
+  if (!user) { tageMap = readJSON(TAG_KEY); return; }
+  const { data, error } = await db.from('lerntage').select('tag, durchgaenge').eq('user_id', user.id);
+  if (error) return console.warn('Lerntage nicht geladen:', error.message);
+  data.forEach(r => { tageMap[r.tag] = r.durchgaenge; });
+}
+
+// Heute noch nichts gelernt: die Serie aus gestern zählt weiter, bis der Tag um ist
+function serie() {
+  let count = 0;
+  const d = new Date();
+  if (!tageMap[keyOf(d)]) d.setDate(d.getDate() - 1);
+  while (tageMap[keyOf(d)]) {
+    count++;
+    d.setDate(d.getDate() - 1);
+  }
+  return count;
+}
+
+async function recordTag() {
+  const key = keyOf(new Date());
+  tageMap[key] = (tageMap[key] || 0) + 1;
+  if (!user) {
+    const tage = readJSON(TAG_KEY);
+    tage[key] = tageMap[key];
+    localStorage.setItem(TAG_KEY, JSON.stringify(tage));
+    return;
+  }
+  const { error } = await db.from('lerntage')
+    .upsert({ user_id: user.id, tag: key, durchgaenge: tageMap[key] }, { onConflict: 'user_id,tag' });
+  if (error) console.warn('Lerntag nicht gespeichert:', error.message);
+}
+
+function streakHTML() {
+  const s = serie();
+  const heute = tageMap[keyOf(new Date())] || 0;
+  if (!s) return '<p class="streak muted">Noch keine Serie. Eine Vokabel heute üben, dann startet sie.</p>';
+  return `<p class="streak"><strong>${s} ${s === 1 ? 'Tag' : 'Tage'}</strong> in Folge gelernt${heute ? '' : ' · heute noch offen'}</p>`;
 }
 
 // Kategorie nach den letzten 3 Durchgängen: 3 richtig = grün, 1–2 = gelb, 0 = rot.
@@ -171,6 +233,7 @@ async function recordResult(w, ok) {
     updated_at: new Date().toISOString(),
   };
   verlaufMap[w.id] = neu;
+  recordTag();
 
   if (!user) {
     const gast = readGast();
@@ -248,6 +311,7 @@ async function viewLists() {
 
   const others = pub.filter(s => !user || s.user_id !== user.id);
   app.innerHTML = `
+  ${streakHTML()}
   ${user ? '' : '<p class="muted intro">Wähle ein öffentliches Lernset zum Üben. Zum Anlegen eigener Lernsets kannst du dich unten anmelden.</p>'}
   ${mineHTML}
   <section class="card">
@@ -318,6 +382,7 @@ async function viewSet(id) {
   <p><a href="#">← ${isOwner ? 'Meine Lernsets' : 'Alle Lernsets'}</a></p>
   <h2>${esc(set.name)} ${set.is_public ? '<span class="tag">öffentlich</span>' : ''}</h2>
   <p class="muted small-text">${count} ${count === 1 ? 'Vokabel' : 'Vokabeln'} · erstellt am ${formatDate(set.created_at)}</p>
+  ${streakHTML()}
 
   <section class="card">
     <h3>Lernen</h3>
@@ -326,6 +391,7 @@ async function viewSet(id) {
       <a class="mode" href="#study/${id}/cards"><strong>Karteikarten</strong><span>Wort ansehen, umdrehen, selbst einschätzen</span></a>
       <a class="mode" href="#study/${id}/quiz"><strong>Abfragen</strong><span>Englische Übersetzung eintippen</span></a>
       <a class="mode" href="#study/${id}/match"><strong>Zuordnen</strong><span>Paare so schnell wie möglich finden</span></a>
+      <a class="mode" href="#study/${id}/mix"><strong>Gemischt</strong><span>Karten und Abfragen, beide Richtungen durcheinander</span></a>
       <a class="mode" href="#study/${id}/test"><strong>Test</strong><span>20 zufällige Wörter, Ergebnis in Grün, Gelb, Rot</span></a>
     </div>` : '<p class="muted">Füge unten zuerst Vokabeln hinzu, dann kannst du lernen.</p>'}
     ${user && !isOwner ? '<div class="row"><button id="copy" class="secondary">In meine Lernsets kopieren</button></div>' : ''}
@@ -466,6 +532,7 @@ async function viewStudy(id, mode) {
   else if (mode === 'quiz') quizMode(words, id, box);
   else if (mode === 'match') matchMode(words, id, box);
   else if (mode === 'test') testMode(words, id, box);
+  else if (mode === 'mix') mixMode(words, id, box);
   else box.innerHTML = '<p class="muted">Unbekannter Modus.</p>';
 }
 
@@ -836,6 +903,131 @@ function testMode(pool, setId, box) {
     box.querySelector('#back').onclick = () => { location.hash = `#set/${setId}`; };
   }
 
+  show();
+}
+
+// Gemischt: Karteikarten und Abfragen, beide Richtungen, zufällige Reihenfolge.
+// Falsche Antworten kommen am Ende der Runde noch einmal.
+function mixMode(words, setId, box) {
+  const plan = w => ({
+    w,
+    typ: Math.random() < 0.5 ? 'karte' : 'tippen',
+    richtung: Math.random() < 0.5 ? 'de' : 'en', // de: Deutsch zeigen, en: Englisch zeigen
+  });
+  let queue = shuffle(words.map(plan));
+  let wrong = [];
+  let i = 0;
+  let correct = 0;
+  const attempted = new Set();
+
+  // Erste Antwort zählt für die Anzeige, falsche kommen in die Wiederholung
+  function score(item, ok) {
+    if (!attempted.has(item.w.id)) {
+      attempted.add(item.w.id);
+      if (ok) correct++;
+    }
+    if (!ok) wrong.push(item);
+  }
+
+  function show() {
+    document.onkeydown = null;
+    if (i >= queue.length) {
+      if (wrong.length) {
+        queue = shuffle(wrong);
+        wrong = [];
+        i = 0;
+        return show();
+      }
+      box.innerHTML = `
+        <section class="card center">
+          <h2>Fertig!</h2>
+          <p>${correct} von ${words.length} auf Anhieb richtig.</p>
+          <div class="row" style="justify-content:center"><button id="restart">Nochmal gemischt</button></div>
+        </section>`;
+      box.querySelector('#restart').onclick = () => mixMode(words, setId, box);
+      return;
+    }
+
+    const item = queue[i];
+    const { w, typ, richtung } = item;
+    const frage = richtung === 'de' ? w.deutsch : w.englisch;
+    const antwort = richtung === 'de' ? w.englisch : w.deutsch;
+    const label = `${typ === 'karte' ? 'Karteikarte' : 'Abfrage'} · ${richtung === 'de' ? 'Deutsch → Englisch' : 'Englisch → Deutsch'}`;
+    const kopf = `<div class="progress">${i + 1} / ${queue.length} · ${label}</div>`;
+
+    if (typ === 'karte') {
+      box.innerHTML = `
+        <section class="card center">
+          ${kopf}
+          <div class="face" id="face">${esc(frage)}</div>
+          <div class="row" id="actions" style="justify-content:center"><button id="flip">Umdrehen</button></div>
+          <p class="hint">Leertaste oder Enter zum Umdrehen</p>
+        </section>`;
+
+      const flip = () => {
+        document.onkeydown = null;
+        box.querySelector('#face').innerHTML = `${esc(frage)}<div class="answer">${esc(antwort)}</div>`;
+        box.querySelector('#actions').innerHTML = `
+          ${speakBtn()}
+          <button id="again" class="secondary">Nochmal</button>
+          <button id="know">Gewusst</button>`;
+        box.querySelector('.hint').textContent = 'N = nochmal · G = gewusst';
+        bindSpeak(box, w.englisch);
+
+        const know = () => { recordResult(w, true); score(item, true); i++; show(); };
+        const again = () => { recordResult(w, false); score(item, false); i++; show(); };
+        box.querySelector('#know').onclick = know;
+        box.querySelector('#again').onclick = again;
+        document.onkeydown = e => {
+          if (e.key === 'g' || e.key === 'G') know();
+          else if (e.key === 'n' || e.key === 'N') again();
+        };
+      };
+      box.querySelector('#flip').onclick = flip;
+      document.onkeydown = e => {
+        if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); }
+      };
+      return;
+    }
+
+    // Abfrage
+    box.innerHTML = `
+      <section class="card center">
+        ${kopf}
+        <div class="face">${esc(frage)}</div>
+        <form id="answer" class="row" style="justify-content:center">
+          <input id="ans" autocomplete="off" required aria-label="Übersetzung"
+            placeholder="${richtung === 'de' ? 'Englische Übersetzung' : 'Deutsche Übersetzung'}">
+          <button id="submitBtn">Prüfen</button>
+        </form>
+        <div id="feedback"></div>
+      </section>`;
+
+    const input = box.querySelector('#ans');
+    const submitBtn = box.querySelector('#submitBtn');
+    let answered = false;
+    input.focus();
+
+    box.querySelector('#answer').onsubmit = e => {
+      e.preventDefault();
+      if (answered) { i++; return show(); }
+      answered = true;
+
+      const ok = isCorrect(input.value, antwort);
+      recordResult(w, ok);
+      score(item, ok);
+      input.disabled = true;
+
+      const fb = box.querySelector('#feedback');
+      fb.innerHTML = (ok
+        ? '<p class="ok">✔ Richtig</p>'
+        : `<p class="bad">✘ Richtig wäre: <strong>${esc(antwort)}</strong></p>`) + speakRowHTML();
+      bindSpeak(fb, w.englisch);
+
+      submitBtn.textContent = 'Weiter';
+      submitBtn.focus();
+    };
+  }
   show();
 }
 
