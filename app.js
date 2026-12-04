@@ -1,0 +1,543 @@
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const app = document.getElementById('app');
+const userbar = document.getElementById('userbar');
+let user = null;
+
+// ---------- Hilfsfunktionen ----------
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function normalize(s) {
+  return s.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+// Mehrere richtige Antworten werden mit "/" getrennt, z. B. "to see/to look"
+function isCorrect(input, answer) {
+  const given = normalize(input);
+  return answer.split('/').map(normalize).filter(Boolean).includes(given);
+}
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+function check(error) { if (error) throw error; }
+
+// ---------- Start, Login, Routing ----------
+async function init() {
+  const { data } = await db.auth.getSession();
+  user = data.session?.user ?? null;
+  db.auth.onAuthStateChange((_event, session) => {
+    user = session?.user ?? null;
+    route();
+  });
+  route();
+}
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function renderUserbar() {
+  const target = currentTheme() === 'dark' ? 'Hell' : 'Dunkel';
+  userbar.innerHTML = `
+    <button id="theme" class="secondary small" title="Farbschema wechseln">${target}</button>
+    ${user ? `<span>${esc(user.email)}</span> <button id="logout" class="secondary small">Abmelden</button>` : ''}`;
+
+  document.getElementById('theme').onclick = () => {
+    const next = currentTheme() === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    localStorage.setItem('theme', next);
+    renderUserbar();
+  };
+  const btn = document.getElementById('logout');
+  if (btn) btn.onclick = () => db.auth.signOut();
+}
+
+window.addEventListener('hashchange', route);
+
+async function route() {
+  renderUserbar();
+  const parts = location.hash.replace(/^#/, '').split('/');
+  try {
+    if (parts[0] === 'set' && parts[1]) return await viewSet(parts[1]);
+    if (parts[0] === 'study' && parts[1] && parts[2]) return await viewStudy(parts[1], parts[2]);
+    return await viewLists();
+  } catch (e) {
+    app.innerHTML = `<p class="error">Fehler: ${esc(e.message)}</p>`;
+  }
+}
+
+// ---------- Startseite: Login und Lernset-Listen ----------
+function loginHTML() {
+  return `
+  <section class="card">
+    <h2>Anmelden</h2>
+    <form id="login" class="stack">
+      <input name="email" type="email" placeholder="E-Mail" required>
+      <input name="password" type="password" placeholder="Passwort (mind. 6 Zeichen)" required>
+      <div class="row">
+        <button>Anmelden</button>
+        <button type="button" id="signup" class="secondary">Registrieren</button>
+      </div>
+    </form>
+  </section>`;
+}
+
+function bindLogin() {
+  const form = document.getElementById('login');
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(form);
+    const { error } = await db.auth.signInWithPassword({
+      email: f.get('email'),
+      password: f.get('password'),
+    });
+    if (error) alert(error.message);
+  };
+  document.getElementById('signup').onclick = async () => {
+    if (!form.reportValidity()) return;
+    const f = new FormData(form);
+    const { data, error } = await db.auth.signUp({
+      email: f.get('email'),
+      password: f.get('password'),
+    });
+    if (error) return alert(error.message);
+    if (!data.session) alert('Bitte bestätige zuerst deine E-Mail, dann kannst du dich anmelden.');
+  };
+}
+
+function formatDate(iso) {
+  return new Date(iso).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+
+function listHTML(sets, emptyText) {
+  if (!sets.length) return `<p class="muted">${emptyText}</p>`;
+  return `<ul class="sets">${sets.map(s => `
+    <li><a href="#set/${s.id}">${esc(s.name)}</a>
+      ${s.is_public ? '<span class="tag">öffentlich</span>' : ''}
+      <span class="muted small-text"> · erstellt am ${formatDate(s.created_at)}</span></li>`).join('')}</ul>`;
+}
+
+async function viewLists() {
+  let html = '';
+  if (!user) {
+    html += loginHTML();
+  } else {
+    const { data: mine, error } = await db.from('lernsets')
+      .select('*').eq('user_id', user.id).order('created_at');
+    check(error);
+    html += `
+    <section class="card">
+      <h2>Meine Lernsets</h2>
+      <form id="newSet" class="row">
+        <input name="name" placeholder="Name des neuen Lernsets" required>
+        <button>Anlegen</button>
+      </form>
+      ${listHTML(mine, 'Noch keine Lernsets. Lege oben das erste an.')}
+    </section>`;
+  }
+
+  const { data: pub, error: pubErr } = await db.from('lernsets')
+    .select('*').eq('is_public', true).order('created_at');
+  check(pubErr);
+  const others = pub.filter(s => !user || s.user_id !== user.id);
+  html += `
+  <section class="card">
+    <h2>Öffentliche Lernsets</h2>
+    ${listHTML(others, 'Keine öffentlichen Lernsets von anderen.')}
+  </section>`;
+
+  app.innerHTML = html;
+
+  if (!user) {
+    bindLogin();
+  } else {
+    document.getElementById('newSet').onsubmit = async e => {
+      e.preventDefault();
+      const name = new FormData(e.target).get('name').trim();
+      const { data, error } = await db.from('lernsets').insert({ name }).select().single();
+      if (error) return alert(error.message);
+      location.hash = `#set/${data.id}`;
+    };
+  }
+}
+
+// ---------- Lernset-Ansicht (Bearbeiten für Besitzer, sonst nur ansehen/kopieren) ----------
+async function viewSet(id) {
+  const { data: set, error } = await db.from('lernsets').select('*').eq('id', id).single();
+  check(error);
+  const { data: words, error: wErr } = await db.from('vokabeln')
+    .select('*').eq('set_id', id).order('created_at');
+  check(wErr);
+  const isOwner = !!user && set.user_id === user.id;
+
+  app.innerHTML = `
+  <p><a href="#">← Alle Lernsets</a></p>
+  <h2>${esc(set.name)} ${set.is_public ? '<span class="tag">öffentlich</span>' : ''}</h2>
+  <p class="muted small-text">Erstellt am ${formatDate(set.created_at)}</p>
+  <div class="row">
+    <a class="button" href="#study/${id}/cards">Karteikarten</a>
+    <a class="button" href="#study/${id}/quiz">Abfragen</a>
+    <a class="button" href="#study/${id}/match">Zuordnen</a>
+    ${user && !isOwner ? '<button id="copy" class="secondary">In meine Lernsets kopieren</button>' : ''}
+  </div>
+
+  ${isOwner ? `
+  <section class="card">
+    <div class="row">
+      <label><input type="checkbox" id="pub" ${set.is_public ? 'checked' : ''}> Öffentlich machen</label>
+      <button id="rename" class="secondary">Umbenennen</button>
+      <button id="delset" class="danger">Lernset löschen</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3>Vokabel hinzufügen</h3>
+    <form id="addWord" class="row">
+      <input name="deutsch" placeholder="Deutsch" required>
+      <input name="englisch" placeholder="Englisch (mehrere mit / trennen)" required>
+      <button>Hinzufügen</button>
+    </form>
+    <details>
+      <summary>Mehrere auf einmal einfügen</summary>
+      <form id="bulk" class="stack">
+        <textarea name="text" rows="6" placeholder="Eine Vokabel pro Zeile: deutsch;englisch"></textarea>
+        <div><button>Alle hinzufügen</button></div>
+      </form>
+    </details>
+  </section>` : ''}
+
+  <section class="card">
+    <h3>${words.length} Vokabeln</h3>
+    <table>
+      ${words.map(w => `<tr>
+        <td>${esc(w.deutsch)}</td>
+        <td>${esc(w.englisch)}</td>
+        <td>${isOwner ? `<button class="danger small" data-del="${w.id}">✕</button>` : ''}</td>
+      </tr>`).join('')}
+    </table>
+  </section>`;
+
+  if (isOwner) {
+    document.getElementById('pub').onchange = async e => {
+      const { error } = await db.from('lernsets').update({ is_public: e.target.checked }).eq('id', id);
+      if (error) alert(error.message); else route();
+    };
+    document.getElementById('rename').onclick = async () => {
+      const name = prompt('Neuer Name:', set.name);
+      if (!name || !name.trim()) return;
+      const { error } = await db.from('lernsets').update({ name: name.trim() }).eq('id', id);
+      if (error) alert(error.message); else route();
+    };
+    document.getElementById('delset').onclick = async () => {
+      if (!confirm(`„${set.name}“ wirklich löschen? Alle Vokabeln gehen verloren.`)) return;
+      const { error } = await db.from('lernsets').delete().eq('id', id);
+      if (error) alert(error.message); else location.hash = '';
+    };
+    document.getElementById('addWord').onsubmit = async e => {
+      e.preventDefault();
+      const f = new FormData(e.target);
+      const { error } = await db.from('vokabeln').insert({
+        set_id: id,
+        deutsch: f.get('deutsch').trim(),
+        englisch: f.get('englisch').trim(),
+      });
+      if (error) alert(error.message); else route();
+    };
+    document.getElementById('bulk').onsubmit = async e => {
+      e.preventDefault();
+      const rows = new FormData(e.target).get('text').split('\n')
+        .map(line => line.split(';').map(x => x.trim()))
+        .filter(([d, en]) => d && en)
+        .map(([deutsch, englisch]) => ({ set_id: id, deutsch, englisch }));
+      if (!rows.length) return alert('Keine gültigen Zeilen gefunden. Format: deutsch;englisch');
+      const { error } = await db.from('vokabeln').insert(rows);
+      if (error) alert(error.message); else route();
+    };
+    app.querySelectorAll('[data-del]').forEach(btn => {
+      btn.onclick = async () => {
+        const { error } = await db.from('vokabeln').delete().eq('id', btn.dataset.del);
+        if (error) alert(error.message); else route();
+      };
+    });
+  }
+
+  if (user && !isOwner) {
+    document.getElementById('copy').onclick = async () => {
+      const { data: copy, error: cErr } = await db.from('lernsets')
+        .insert({ name: set.name }).select().single();
+      if (cErr) return alert(cErr.message);
+      if (words.length) {
+        const { error } = await db.from('vokabeln').insert(
+          words.map(w => ({ set_id: copy.id, deutsch: w.deutsch, englisch: w.englisch }))
+        );
+        if (error) return alert(error.message);
+      }
+      location.hash = `#set/${copy.id}`;
+    };
+  }
+}
+
+// ---------- Lernmodi ----------
+async function viewStudy(id, mode) {
+  const { data: set, error } = await db.from('lernsets').select('name').eq('id', id).single();
+  check(error);
+  const { data: words, error: wErr } = await db.from('vokabeln')
+    .select('*').eq('set_id', id).order('created_at');
+  check(wErr);
+
+  app.innerHTML = `<p><a href="#set/${id}">← Zurück zu „${esc(set.name)}“</a></p>`;
+  if (!words.length) {
+    app.insertAdjacentHTML('beforeend', '<p class="muted">Dieses Lernset hat noch keine Vokabeln.</p>');
+    return;
+  }
+  const box = document.createElement('div');
+  app.appendChild(box);
+
+  if (mode === 'cards') cardsMode(words, id, box);
+  else if (mode === 'quiz') quizMode(words, id, box);
+  else if (mode === 'match') matchMode(words, id, box);
+  else box.innerHTML = '<p class="muted">Unbekannter Modus.</p>';
+}
+
+// Karteikarten: Deutsch vorne, umdrehen zeigt Englisch, dann „Gewusst“ oder „Nochmal“
+function cardsMode(words, setId, box) {
+  let queue = shuffle([...words]);
+  let again = [];
+  let i = 0;
+  let known = 0;
+  let firstRound = true;
+
+  function show() {
+    if (i >= queue.length) {
+      if (again.length) {
+        queue = shuffle(again);
+        again = [];
+        i = 0;
+        firstRound = false;
+        return show();
+      }
+      box.innerHTML = `
+        <section class="card center">
+          <h2>Fertig!</h2>
+          <p>${known} von ${words.length} im ersten Durchgang gewusst.</p>
+          <div class="row" style="justify-content:center"><button id="restart">Nochmal von vorne</button></div>
+        </section>`;
+      box.querySelector('#restart').onclick = () => cardsMode(words, setId, box);
+      return;
+    }
+
+    const w = queue[i];
+    box.innerHTML = `
+      <section class="card center">
+        <div class="progress">${i + 1} / ${queue.length}</div>
+        <div class="face" id="face">${esc(w.deutsch)}</div>
+        <div class="row" id="actions" style="justify-content:center"><button id="flip">Umdrehen</button></div>
+      </section>`;
+
+    box.querySelector('#flip').onclick = () => {
+      box.querySelector('#face').innerHTML =
+        `${esc(w.deutsch)}<div class="answer">${esc(w.englisch)}</div>`;
+      box.querySelector('#actions').innerHTML = `
+        <button id="again" class="secondary">Nochmal</button>
+        <button id="know">Gewusst</button>`;
+      box.querySelector('#again').onclick = () => { again.push(w); i++; show(); };
+      box.querySelector('#know').onclick = () => {
+        if (firstRound) known++;
+        i++;
+        show();
+      };
+    };
+  }
+  show();
+}
+
+// Abfrage: Deutsch wird gezeigt, du tippst die englische Übersetzung
+function quizMode(words, setId, box) {
+  let queue = shuffle([...words]);
+  let wrong = [];
+  let i = 0;
+  let correct = 0;
+  const attempted = new Set();
+  let answered = false;
+
+  function show() {
+    answered = false;
+    if (i >= queue.length) {
+      if (wrong.length) {
+        queue = shuffle(wrong);
+        wrong = [];
+        i = 0;
+        return show();
+      }
+      box.innerHTML = `
+        <section class="card center">
+          <h2>Fertig!</h2>
+          <p>${correct} von ${words.length} auf Anhieb richtig.</p>
+          <div class="row" style="justify-content:center"><button id="restart">Nochmal von vorne</button></div>
+        </section>`;
+      box.querySelector('#restart').onclick = () => quizMode(words, setId, box);
+      return;
+    }
+
+    const w = queue[i];
+    box.innerHTML = `
+      <section class="card center">
+        <div class="progress">${i + 1} / ${queue.length}</div>
+        <div class="face">${esc(w.deutsch)}</div>
+        <form id="answer" class="row" style="justify-content:center">
+          <input id="ans" autocomplete="off" placeholder="Englische Übersetzung" required>
+          <button id="submitBtn">Prüfen</button>
+        </form>
+        <div id="feedback"></div>
+      </section>`;
+
+    const input = box.querySelector('#ans');
+    const submitBtn = box.querySelector('#submitBtn');
+    input.focus();
+
+    box.querySelector('#answer').onsubmit = e => {
+      e.preventDefault();
+      if (answered) { i++; return show(); }
+      answered = true;
+
+      const ok = isCorrect(input.value, w.englisch);
+      if (!attempted.has(w.id)) {
+        attempted.add(w.id);
+        if (ok) correct++;
+      }
+      if (!ok) wrong.push(w);
+
+      input.disabled = true;
+      box.querySelector('#feedback').innerHTML = ok
+        ? '<p class="ok">✔ Richtig</p>'
+        : `<p class="bad">✘ Richtig wäre: <strong>${esc(w.englisch)}</strong></p>`;
+      submitBtn.textContent = 'Weiter';
+      submitBtn.focus();
+    };
+  }
+  show();
+}
+
+// Zuordnen: Deutsch und Englisch so schnell wie möglich paarweise anklicken
+function matchMode(words, setId, box) {
+  const round = shuffle([...words]).slice(0, 10);
+  const left = shuffle([...round]);
+  const right = shuffle([...round]);
+  const bestKey = `best-match-${setId}-${round.length}`;
+  const best = JSON.parse(localStorage.getItem(bestKey) || 'null');
+
+  let pick = { l: null, r: null };
+  let matched = 0;
+  let errors = 0;
+  let combo = 0;
+  let bestCombo = 0;
+  let startTime = null;
+  let timerId = null;
+  let busy = false;
+  let finished = false;
+
+  const fmt = ms => (ms / 1000).toFixed(1).replace('.', ',') + ' s';
+  const elapsed = () => (startTime ? Date.now() - startTime : 0);
+  const tile = (id, side, text) =>
+    `<button class="tile" data-id="${id}" data-side="${side}">${esc(text)}</button>`;
+
+  box.innerHTML = `
+    <section class="card">
+      <div class="row match-stats">
+        <span>Zeit <b id="time">0,0 s</b></span>
+        <span>Paare <b id="pairs">0 / ${round.length}</b></span>
+        <span>Fehler <b id="err">0</b></span>
+        <span>Serie <b id="combo">0</b></span>
+      </div>
+      <div class="match-grid">
+        <div class="col">${left.map(w => tile(w.id, 'l', w.deutsch)).join('')}</div>
+        <div class="col">${right.map(w => tile(w.id, 'r', w.englisch)).join('')}</div>
+      </div>
+      <p class="best">${best ? `Beste Zeit: ${fmt(best.ms)}` : 'Noch keine Bestzeit für dieses Set'}</p>
+    </section>`;
+
+  function renderStats() {
+    box.querySelector('#err').textContent = errors;
+    box.querySelector('#combo').textContent = combo;
+    box.querySelector('#pairs').textContent = `${matched} / ${round.length}`;
+  }
+
+  function tick() {
+    if (!box.isConnected) { clearInterval(timerId); return; }
+    box.querySelector('#time').textContent = fmt(elapsed());
+  }
+
+  function judge() {
+    const l = pick.l;
+    const r = pick.r;
+    if (l.dataset.id === r.dataset.id) {
+      matched++;
+      combo++;
+      bestCombo = Math.max(bestCombo, combo);
+      [l, r].forEach(t => {
+        t.classList.remove('sel');
+        t.classList.add('done');
+        t.disabled = true;
+      });
+      pick = { l: null, r: null };
+      renderStats();
+      if (matched === round.length) finish();
+    } else {
+      errors++;
+      combo = 0;
+      busy = true;
+      [l, r].forEach(t => {
+        t.classList.remove('sel');
+        t.classList.add('wrong');
+      });
+      renderStats();
+      setTimeout(() => {
+        [l, r].forEach(t => t.classList.remove('wrong'));
+        pick = { l: null, r: null };
+        busy = false;
+      }, 600);
+    }
+  }
+
+  function finish() {
+    finished = true;
+    clearInterval(timerId);
+    const ms = elapsed();
+    const isNew = !best || ms < best.ms;
+    if (isNew) localStorage.setItem(bestKey, JSON.stringify({ ms, errors }));
+    const bestLine = isNew ? '<span class="new">Neue Bestzeit!</span>' : `Beste Zeit: ${fmt(best.ms)}`;
+
+    box.innerHTML = `
+      <section class="card center">
+        <h2>Geschafft!</h2>
+        <p>Zeit <b>${fmt(ms)}</b> · Fehler <b>${errors}</b> · Beste Serie <b>${bestCombo}</b></p>
+        <p class="best">${bestLine}</p>
+        <div class="row" style="justify-content:center">
+          <button id="again">Neue Runde</button>
+          <button id="back" class="secondary">Zurück zum Set</button>
+        </div>
+      </section>`;
+    box.querySelector('#again').onclick = () => matchMode(words, setId, box);
+    box.querySelector('#back').onclick = () => { location.hash = `#set/${setId}`; };
+  }
+
+  box.querySelector('.match-grid').onclick = e => {
+    const t = e.target.closest('.tile');
+    if (!t || busy || finished || t.disabled) return;
+    if (!startTime) {
+      startTime = Date.now();
+      timerId = setInterval(tick, 100);
+    }
+    const side = t.dataset.side;
+    if (pick[side]) pick[side].classList.remove('sel');
+    pick[side] = t;
+    t.classList.add('sel');
+    if (pick.l && pick.r) judge();
+  };
+}
+
+init();
