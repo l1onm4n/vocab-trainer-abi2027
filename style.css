@@ -15,6 +15,8 @@
   --ok: #17703a;
   --tag-bg: #e7f5ec;
   --error: #c0392b;
+  --warn: #9a6400;
+  --warn-bg: #fff4d6;
   --danger-bg: #fdf1ef;
   --focus: #2456c8;
   --radius: 8px;
@@ -38,6 +40,8 @@
   --ok: #6fd69a;
   --tag-bg: #173325;
   --error: #ff8d7f;
+  --warn: #f5c04d;
+  --warn-bg: #3b2f12;
   --danger-bg: #3a2220;
   --focus: #7fa6ff;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 2px 8px rgba(0, 0, 0, 0.2);
@@ -281,6 +285,44 @@ summary:hover { color: var(--accent-hover); }
 .tile.done:disabled { opacity: 0.35; }
 .best { font-size: 0.9rem; color: var(--text-muted); margin: 0.75rem 0 0; }
 .best .new { color: var(--ok); font-weight: 650; }
+
+/* ---------- Test: Ergebnis und Status ---------- */
+.warn { color: var(--warn); font-weight: 600; }
+.result-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.5rem;
+  margin: 0.75rem 0 1.25rem;
+}
+.result {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.75rem 0.5rem;
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+.result .num { font-size: 1.6rem; font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; }
+.result.gruen { border-color: var(--ok); }
+.result.gelb { border-color: var(--warn); }
+.result.rot { border-color: var(--error); }
+h3.gruen { color: var(--ok); }
+h3.gelb { color: var(--warn); }
+h3.rot { color: var(--error); }
+ul.plain { margin: 0.3rem 0 1.1rem; padding-left: 1.2rem; }
+ul.plain li { margin: 0.15rem 0; }
+
+.status {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.status.gruen { background: var(--tag-bg); color: var(--ok); }
+.status.gelb { background: var(--warn-bg); color: var(--warn); }
+.status.rot { background: var(--danger-bg); color: var(--error); }
 
 @media (max-width: 540px) {
   .face { font-size: 1.6rem; }

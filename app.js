@@ -172,6 +172,15 @@ async function viewSet(id) {
   const { data: words, error: wErr } = await db.from('vokabeln')
     .select('*').eq('set_id', id).order('created_at');
   check(wErr);
+  // Letzter Stand pro Vokabel (grün/gelb/rot). Fehlt die Tabelle, zeigt die Seite trotzdem alles an.
+  const statusMap = {};
+  if (user && words.length) {
+    const { data: st, error: sErr } = await db.from('fortschritt')
+      .select('vokabel_id, status').eq('user_id', user.id).in('vokabel_id', words.map(w => w.id));
+    if (sErr) console.warn('Fortschritt nicht geladen:', sErr.message);
+    else st.forEach(s => { statusMap[s.vokabel_id] = s.status; });
+  }
+  const statusLabel = { gruen: 'gekonnt', gelb: 'unsicher', rot: 'nicht gekonnt' };
   const isOwner = !!user && set.user_id === user.id;
 
   app.innerHTML = `
@@ -182,6 +191,7 @@ async function viewSet(id) {
     <a class="button" href="#study/${id}/cards">Karteikarten</a>
     <a class="button" href="#study/${id}/quiz">Abfragen</a>
     <a class="button" href="#study/${id}/match">Zuordnen</a>
+    <a class="button" href="#study/${id}/test">Test (20)</a>
     ${user && !isOwner ? '<button id="copy" class="secondary">In meine Lernsets kopieren</button>' : ''}
   </div>
 
@@ -216,6 +226,7 @@ async function viewSet(id) {
       ${words.map(w => `<tr>
         <td>${esc(w.deutsch)}</td>
         <td>${esc(w.englisch)}</td>
+        <td>${statusMap[w.id] ? `<span class="status ${statusMap[w.id]}">${statusLabel[statusMap[w.id]]}</span>` : ''}</td>
         <td>${isOwner ? `<button class="danger small" data-del="${w.id}">✕</button>` : ''}</td>
       </tr>`).join('')}
     </table>
@@ -300,6 +311,7 @@ async function viewStudy(id, mode) {
   if (mode === 'cards') cardsMode(words, id, box);
   else if (mode === 'quiz') quizMode(words, id, box);
   else if (mode === 'match') matchMode(words, id, box);
+  else if (mode === 'test') testMode(words, id, box);
   else box.innerHTML = '<p class="muted">Unbekannter Modus.</p>';
 }
 
@@ -344,6 +356,8 @@ function cardsMode(words, setId, box) {
       box.querySelector('#actions').innerHTML = `
         <button id="again" class="secondary">Nochmal</button>
         <button id="know">Gewusst</button>`;
+      box.querySelector('#actions').insertAdjacentHTML('afterbegin', speakButtonHTML());
+      bindSpeak(box, w.englisch);
       box.querySelector('#again').onclick = () => { again.push(w); i++; show(); };
       box.querySelector('#know').onclick = () => {
         if (firstRound) known++;
@@ -417,6 +431,9 @@ function quizMode(words, setId, box) {
         : `<p class="bad">✘ Richtig wäre: <strong>${esc(w.englisch)}</strong></p>`;
       submitBtn.textContent = 'Weiter';
       submitBtn.focus();
+      const fb = box.querySelector('#feedback');
+      fb.insertAdjacentHTML('beforeend', speakButtonHTML());
+      bindSpeak(fb, w.englisch);
     };
   }
   show();
@@ -538,6 +555,153 @@ function matchMode(words, setId, box) {
     t.classList.add('sel');
     if (pick.l && pick.r) judge();
   };
+}
+
+// ---------- Aussprache ----------
+// Sprachausgabe über den Browser: kostenlos, funktioniert auf PC und Handy.
+// Bei „Hand/hand“ spricht er nur den ersten Teil vor.
+function speak(text) {
+  if (!('speechSynthesis' in window)) return alert('Dein Browser unterstützt keine Sprachausgabe.');
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text.split('/')[0].trim());
+  u.lang = 'en-US';
+  u.rate = 0.9;
+  speechSynthesis.speak(u);
+}
+function speakButtonHTML() {
+  return `<div class="row" style="justify-content:center"><button type="button" id="speak" class="secondary small">Aussprache</button></div>`;
+}
+function bindSpeak(container, text) {
+  const btn = container.querySelector('#speak');
+  if (btn) btn.onclick = () => speak(text);
+}
+
+// ---------- Auswertung für den Test ----------
+// Tippfehler-Abstand: Anzahl der Fehler (Buchstabe falsch, fehlt, zu viel
+// oder zwei nebeneinanderliegende Buchstaben vertauscht)
+function tippfehlerAbstand(a, b) {
+  const d = [];
+  for (let i = 0; i <= a.length; i++) d[i] = [i];
+  for (let j = 0; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return d[a.length][b.length];
+}
+
+// grün: richtig · gelb: nur ein Tippfehler (ab 4 Buchstaben) · rot: falsch
+function judgeStatus(input, answer) {
+  if (isCorrect(input, answer)) return 'gruen';
+  const given = normalize(input);
+  const close = answer.split('/').map(normalize)
+    .some(a => a.length >= 4 && tippfehlerAbstand(given, a) <= 1);
+  return close ? 'gelb' : 'rot';
+}
+
+// Speichert den letzten Stand pro Vokabel. Nur für eingeloggte Nutzer.
+async function saveStatuses(results) {
+  const now = new Date().toISOString();
+  const rows = results.map(r => ({
+    user_id: user.id,
+    vokabel_id: r.w.id,
+    status: r.status,
+    updated_at: now,
+  }));
+  const { error } = await db.from('fortschritt').upsert(rows, { onConflict: 'user_id,vokabel_id' });
+  if (error) alert('Der Stand konnte nicht gespeichert werden: ' + error.message);
+}
+
+// ---------- Test: 20 zufällige Vokabeln, Ergebnis in grün, gelb, rot ----------
+function testMode(pool, setId, box) {
+  const picked = shuffle([...pool]).slice(0, 20);
+  const results = [];
+  let i = 0;
+
+  function show() {
+    if (i >= picked.length) return finishTest();
+    const w = picked[i];
+    box.innerHTML = `
+      <section class="card center">
+        <div class="progress">Test ${i + 1} / ${picked.length}</div>
+        <div class="face">${esc(w.deutsch)}</div>
+        <form id="answer" class="row" style="justify-content:center">
+          <input id="ans" autocomplete="off" placeholder="Englische Übersetzung" required>
+          <button id="submitBtn">Prüfen</button>
+        </form>
+        <div id="feedback"></div>
+      </section>`;
+
+    const input = box.querySelector('#ans');
+    const submitBtn = box.querySelector('#submitBtn');
+    let answered = false;
+    input.focus();
+
+    box.querySelector('#answer').onsubmit = e => {
+      e.preventDefault();
+      if (answered) { i++; return show(); }
+      answered = true;
+
+      const status = judgeStatus(input.value, w.englisch);
+      results.push({ w, status });
+      input.disabled = true;
+
+      const text = status === 'gruen'
+        ? '<p class="ok">✔ Richtig</p>'
+        : status === 'gelb'
+          ? `<p class="warn">Fast richtig, nur ein Tippfehler. Richtig: <strong>${esc(w.englisch)}</strong></p>`
+          : `<p class="bad">✘ Richtig wäre: <strong>${esc(w.englisch)}</strong></p>`;
+      const fb = box.querySelector('#feedback');
+      fb.innerHTML = text + speakButtonHTML();
+      bindSpeak(fb, w.englisch);
+
+      submitBtn.textContent = 'Weiter';
+      submitBtn.focus();
+    };
+  }
+
+  function finishTest() {
+    if (user) saveStatuses(results);
+
+    const groups = { rot: [], gelb: [], gruen: [] };
+    results.forEach(r => groups[r.status].push(r.w));
+    const retry = [...groups.rot, ...groups.gelb];
+
+    const section = (key, title) => groups[key].length
+      ? `<h3 class="${key}">${title} (${groups[key].length})</h3>
+         <ul class="plain">${groups[key].map(w => `<li>${esc(w.deutsch)} – ${esc(w.englisch)}</li>`).join('')}</ul>`
+      : '';
+
+    box.innerHTML = `
+      <section class="card">
+        <h2>Ergebnis</h2>
+        <div class="result-grid">
+          <div class="result gruen"><div class="num">${groups.gruen.length}</div>grün · gekonnt</div>
+          <div class="result gelb"><div class="num">${groups.gelb.length}</div>gelb · unsicher</div>
+          <div class="result rot"><div class="num">${groups.rot.length}</div>rot · nicht gekonnt</div>
+        </div>
+        ${section('rot', 'Rot: nicht gekonnt')}
+        ${section('gelb', 'Gelb: unsicher')}
+        ${section('gruen', 'Grün: gekonnt')}
+        ${!user ? '<p class="muted">Zum Speichern deines Standes bitte anmelden.</p>' : ''}
+        <div class="row">
+          <button id="retry" ${retry.length ? '' : 'disabled'}>Nur rote und gelbe wiederholen</button>
+          <button id="newtest" class="secondary">Neuer Test</button>
+          <button id="back" class="secondary">Zurück zum Set</button>
+        </div>
+      </section>`;
+
+    box.querySelector('#retry').onclick = () => testMode(retry, setId, box);
+    box.querySelector('#newtest').onclick = () => testMode(pool, setId, box);
+    box.querySelector('#back').onclick = () => { location.hash = `#set/${setId}`; };
+  }
+
+  show();
 }
 
 init();
