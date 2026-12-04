@@ -63,6 +63,7 @@ async function route() {
   const parts = location.hash.replace(/^#/, '').split('/');
   try {
     if (parts[0] === 'set' && parts[1]) return await viewSet(parts[1]);
+    if (parts[0] === 'progress') return await viewProgress();
     if (parts[0] === 'study' && parts[1] && parts[2]) return await viewStudy(parts[1], parts[2]);
     return await viewLists();
   } catch (e) {
@@ -137,6 +138,7 @@ async function viewLists() {
         <button>Anlegen</button>
       </form>
       ${listHTML(mine, 'Noch keine Lernsets. Lege oben das erste an.')}
+      <p class="small-text"><a href="#progress">Mein Fortschritt →</a></p>
     </section>`;
   }
 
@@ -172,15 +174,7 @@ async function viewSet(id) {
   const { data: words, error: wErr } = await db.from('vokabeln')
     .select('*').eq('set_id', id).order('created_at');
   check(wErr);
-  // Letzter Stand pro Vokabel (grün/gelb/rot). Fehlt die Tabelle, zeigt die Seite trotzdem alles an.
-  const statusMap = {};
-  if (user && words.length) {
-    const { data: st, error: sErr } = await db.from('fortschritt')
-      .select('vokabel_id, status').eq('user_id', user.id).in('vokabel_id', words.map(w => w.id));
-    if (sErr) console.warn('Fortschritt nicht geladen:', sErr.message);
-    else st.forEach(s => { statusMap[s.vokabel_id] = s.status; });
-  }
-  const statusLabel = { gruen: 'gekonnt', gelb: 'unsicher', rot: 'nicht gekonnt' };
+  await loadVerlauf(words.map(w => w.id));
   const isOwner = !!user && set.user_id === user.id;
 
   const count = words.length;
@@ -229,7 +223,7 @@ async function viewSet(id) {
       ${words.map(w => `<tr>
         <td>${esc(w.deutsch)}</td>
         <td>${esc(w.englisch)}</td>
-        <td>${statusMap[w.id] ? `<span class="status ${statusMap[w.id]}">${statusLabel[statusMap[w.id]]}</span>` : ''}</td>
+        <td>${verlaufCell(w)}</td>
         <td>${isOwner ? `<button class="danger small" data-del="${w.id}" aria-label="Vokabel löschen">✕</button>` : ''}</td>
       </tr>`).join('')}
     </table>` : ''}
@@ -319,6 +313,7 @@ async function viewStudy(id, mode) {
     .select('*').eq('set_id', id).order('created_at');
   check(wErr);
 
+  await loadVerlauf(words.map(w => w.id));
   app.innerHTML = `<p><a href="#set/${id}">← Zurück zu „${esc(set.name)}“</a></p>`;
   if (!words.length) {
     app.insertAdjacentHTML('beforeend', '<p class="muted">Dieses Lernset hat noch keine Vokabeln.</p>');
@@ -377,8 +372,9 @@ function cardsMode(words, setId, box) {
         <button id="know">Gewusst</button>`;
       box.querySelector('#actions').insertAdjacentHTML('afterbegin', speakButtonHTML());
       bindSpeak(box, w.englisch);
-      box.querySelector('#again').onclick = () => { again.push(w); i++; show(); };
+      box.querySelector('#again').onclick = () => { recordResult(w, false); again.push(w); i++; show(); };
       box.querySelector('#know').onclick = () => {
+        recordResult(w, true);
         if (firstRound) known++;
         i++;
         show();
@@ -438,6 +434,7 @@ function quizMode(words, setId, box) {
       answered = true;
 
       const ok = isCorrect(input.value, w.englisch);
+      recordResult(w, ok);
       if (!attempted.has(w.id)) {
         attempted.add(w.id);
         if (ok) correct++;
@@ -623,17 +620,58 @@ function judgeStatus(input, answer) {
   return close ? 'gelb' : 'rot';
 }
 
-// Speichert den letzten Stand pro Vokabel. Nur für eingeloggte Nutzer.
-async function saveStatuses(results) {
-  const now = new Date().toISOString();
-  const rows = results.map(r => ({
+// ---------- Lernverlauf: jede Antwort zählt als ein Durchgang ----------
+const KAT_LABEL = { gruen: 'gekonnt', gelb: 'unsicher', rot: 'nicht gekonnt' };
+let verlaufMap = {};
+let verlaufWarned = false;
+
+// Lädt den bisherigen Verlauf der Vokabeln (nur für eingeloggte Nutzer)
+async function loadVerlauf(ids) {
+  verlaufMap = {};
+  if (!user || !ids.length) return;
+  const { data, error } = await db.from('lernverlauf')
+    .select('*').eq('user_id', user.id).in('vokabel_id', ids);
+  if (error) return console.warn('Lernverlauf nicht geladen:', error.message);
+  data.forEach(r => { verlaufMap[r.vokabel_id] = r; });
+}
+
+// Kategorie nach den letzten 3 Durchgängen: 3 richtig = grün, 1–2 = gelb, 0 = rot.
+// null = noch nie geübt.
+function kategorie(eintrag) {
+  if (!eintrag || !eintrag.anzahl) return null;
+  const richtig = eintrag.verlauf.slice(-3).filter(Boolean).length;
+  return richtig === 3 ? 'gruen' : richtig === 0 ? 'rot' : 'gelb';
+}
+
+// Speichert einen Durchgang für eine Vokabel. Ohne Login passiert nichts.
+async function recordResult(w, ok) {
+  if (!user) return;
+  const old = verlaufMap[w.id] || { verlauf: [], anzahl: 0, richtig: 0 };
+  const neu = {
     user_id: user.id,
-    vokabel_id: r.w.id,
-    status: r.status,
-    updated_at: now,
-  }));
-  const { error } = await db.from('fortschritt').upsert(rows, { onConflict: 'user_id,vokabel_id' });
-  if (error) alert('Der Stand konnte nicht gespeichert werden: ' + error.message);
+    vokabel_id: w.id,
+    verlauf: [...old.verlauf, ok].slice(-3),
+    anzahl: old.anzahl + 1,
+    richtig: old.richtig + (ok ? 1 : 0),
+    updated_at: new Date().toISOString(),
+  };
+  verlaufMap[w.id] = neu;
+  const { error } = await db.from('lernverlauf').upsert(neu, { onConflict: 'user_id,vokabel_id' });
+  if (error) {
+    console.warn('Lernverlauf nicht gespeichert:', error.message);
+    if (!verlaufWarned) {
+      verlaufWarned = true;
+      alert('Dein Lernverlauf konnte nicht gespeichert werden: ' + error.message);
+    }
+  }
+}
+
+// Zelle in der Lernset-Ansicht: Kategorie und Anzahl
+function verlaufCell(w) {
+  const e = verlaufMap[w.id];
+  if (!e || !e.anzahl) return '<span class="muted small-text">noch nicht geübt</span>';
+  const k = kategorie(e);
+  return `<span class="status ${k}">${KAT_LABEL[k]}</span> <span class="muted small-text">${e.anzahl}× geübt</span>`;
 }
 
 // ---------- Test: 20 zufällige Vokabeln, Ergebnis in grün, gelb, rot ----------
@@ -668,7 +706,7 @@ function testMode(pool, setId, box) {
 
       const status = judgeStatus(input.value, w.englisch);
       results.push({ w, status });
-      if (user) saveStatuses([{ w, status }]); // sofort speichern, damit auch abgebrochene Tests zählen
+      recordResult(w, status === 'gruen');
       input.disabled = true;
 
       const text = status === 'gruen'
@@ -720,6 +758,67 @@ function testMode(pool, setId, box) {
   }
 
   show();
+}
+
+// ---------- Mein Fortschritt: alle geübten Vokabeln mit Kategorie ----------
+async function viewProgress() {
+  if (!user) {
+    app.innerHTML = '<p><a href="#">← Lernsets</a></p><p class="muted">Bitte zuerst anmelden, um deinen Fortschritt zu sehen.</p>';
+    return;
+  }
+  const { data: rows, error } = await db.from('lernverlauf').select('*').eq('user_id', user.id);
+  check(error);
+  const ids = rows.map(r => r.vokabel_id);
+  let words = [];
+  if (ids.length) {
+    const { data, error: wErr } = await db.from('vokabeln')
+      .select('id, deutsch, englisch, set_id').in('id', ids);
+    check(wErr);
+    words = data;
+  }
+  const wordMap = Object.fromEntries(words.map(w => [w.id, w]));
+  const setIds = [...new Set(words.map(w => w.set_id))];
+  const setNames = {};
+  if (setIds.length) {
+    const { data: sets, error: sErr } = await db.from('lernsets').select('id, name').in('id', setIds);
+    check(sErr);
+    sets.forEach(s => { setNames[s.id] = s.name; });
+  }
+
+  const items = rows
+    .filter(r => wordMap[r.vokabel_id] && r.anzahl > 0)
+    .map(r => {
+      const w = wordMap[r.vokabel_id];
+      return { ...r, deutsch: w.deutsch, englisch: w.englisch, setName: setNames[w.set_id] || '', kat: kategorie(r) };
+    });
+  const order = { rot: 0, gelb: 1, gruen: 2 };
+  items.sort((a, b) => order[a.kat] - order[b.kat] || a.deutsch.localeCompare(b.deutsch, 'de'));
+  const count = k => items.filter(i => i.kat === k).length;
+
+  app.innerHTML = `
+  <p><a href="#">← Lernsets</a></p>
+  <h2>Mein Fortschritt</h2>
+  <section class="card">
+    <div class="result-grid">
+      <div class="result gruen"><div class="num">${count('gruen')}</div>grün · gekonnt</div>
+      <div class="result gelb"><div class="num">${count('gelb')}</div>gelb · unsicher</div>
+      <div class="result rot"><div class="num">${count('rot')}</div>rot · nicht gekonnt</div>
+    </div>
+    <p class="muted small-text">Die Kategorie richtet sich nach den letzten 3 Durchgängen einer Vokabel: 3 richtig = grün, 1 bis 2 = gelb, 0 = rot. Ein Durchgang ist jede Antwort in Karteikarten, Abfrage oder Test.</p>
+  </section>
+  <section class="card">
+    ${items.length ? `
+    <table>
+      <tr class="head"><td><strong>Deutsch</strong></td><td><strong>Englisch</strong></td><td><strong>Lernset</strong></td><td><strong>Geübt</strong></td><td><strong>Kategorie</strong></td></tr>
+      ${items.map(i => `<tr>
+        <td>${esc(i.deutsch)}</td>
+        <td>${esc(i.englisch)}</td>
+        <td class="muted">${esc(i.setName)}</td>
+        <td>${i.anzahl}× · ${i.richtig} richtig</td>
+        <td><span class="status ${i.kat}">${KAT_LABEL[i.kat]}</span></td>
+      </tr>`).join('')}
+    </table>` : '<p class="muted">Noch nichts geübt. Starte in einem Lernset mit Karteikarten, Abfrage oder Test.</p>'}
+  </section>`;
 }
 
 init();
