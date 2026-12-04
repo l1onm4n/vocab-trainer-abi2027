@@ -133,7 +133,7 @@ async function viewLists() {
     <section class="card">
       <h2>Meine Lernsets</h2>
       <form id="newSet" class="row">
-        <input name="name" placeholder="Name des neuen Lernsets" required>
+        <input name="name" placeholder="z. B. Englisch Kapitel 3" required aria-label="Name des neuen Lernsets">
         <button>Anlegen</button>
       </form>
       ${listHTML(mine, 'Noch keine Lernsets. Lege oben das erste an.')}
@@ -183,54 +183,71 @@ async function viewSet(id) {
   const statusLabel = { gruen: 'gekonnt', gelb: 'unsicher', rot: 'nicht gekonnt' };
   const isOwner = !!user && set.user_id === user.id;
 
+  const count = words.length;
   app.innerHTML = `
-  <p><a href="#">← Alle Lernsets</a></p>
+  <p><a href="#">← ${isOwner ? 'Meine Lernsets' : 'Alle Lernsets'}</a></p>
   <h2>${esc(set.name)} ${set.is_public ? '<span class="tag">öffentlich</span>' : ''}</h2>
-  <p class="muted small-text">Erstellt am ${formatDate(set.created_at)}</p>
-  <div class="row">
-    <a class="button" href="#study/${id}/cards">Karteikarten</a>
-    <a class="button" href="#study/${id}/quiz">Abfragen</a>
-    <a class="button" href="#study/${id}/match">Zuordnen</a>
-    <a class="button" href="#study/${id}/test">Test (20)</a>
-    ${user && !isOwner ? '<button id="copy" class="secondary">In meine Lernsets kopieren</button>' : ''}
-  </div>
+  <p class="muted small-text">${count} ${count === 1 ? 'Vokabel' : 'Vokabeln'} · erstellt am ${formatDate(set.created_at)}</p>
+
+  <section class="card">
+    <h3>Lernen</h3>
+    ${count ? `
+    <div class="modes">
+      <a class="mode" href="#study/${id}/cards"><strong>Karteikarten</strong><span>Wort ansehen, umdrehen, selbst einschätzen</span></a>
+      <a class="mode" href="#study/${id}/quiz"><strong>Abfragen</strong><span>Englische Übersetzung eintippen</span></a>
+      <a class="mode" href="#study/${id}/match"><strong>Zuordnen</strong><span>Paare so schnell wie möglich finden</span></a>
+      <a class="mode" href="#study/${id}/test"><strong>Test</strong><span>20 zufällige Wörter, Ergebnis in Grün, Gelb, Rot</span></a>
+    </div>` : '<p class="muted">Füge unten zuerst Vokabeln hinzu, dann kannst du lernen.</p>'}
+    ${user && !isOwner ? '<div class="row"><button id="copy" class="secondary">In meine Lernsets kopieren</button></div>' : ''}
+  </section>
 
   ${isOwner ? `
   <section class="card">
-    <div class="row">
-      <label><input type="checkbox" id="pub" ${set.is_public ? 'checked' : ''}> Öffentlich machen</label>
-      <button id="rename" class="secondary">Umbenennen</button>
-      <button id="delset" class="danger">Lernset löschen</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <h3>Vokabel hinzufügen</h3>
-    <form id="addWord" class="row">
-      <input name="deutsch" placeholder="Deutsch" required>
-      <input name="englisch" placeholder="Englisch (mehrere mit / trennen)" required>
+    <h3>Vokabeln hinzufügen</h3>
+    <form id="addWord" class="add-form">
+      <label class="field"><span>Deutsch</span>
+        <input name="deutsch" required autocomplete="off" placeholder="z. B. Haus"></label>
+      <label class="field"><span>Englisch <small>(mehrere mit / trennen)</small></span>
+        <input name="englisch" required autocomplete="off" placeholder="z. B. house/home"></label>
       <button>Hinzufügen</button>
     </form>
+    <p class="muted small-text">Nach dem Hinzufügen springt der Cursor wieder ins deutsche Feld, du kannst direkt weitertippen.</p>
     <details>
       <summary>Mehrere auf einmal einfügen</summary>
       <form id="bulk" class="stack">
-        <textarea name="text" rows="6" placeholder="Eine Vokabel pro Zeile: deutsch;englisch"></textarea>
+        <textarea name="text" rows="6" placeholder="Eine Vokabel pro Zeile, z. B.&#10;Haus;house&#10;Hund;dog"></textarea>
         <div><button>Alle hinzufügen</button></div>
       </form>
     </details>
   </section>` : ''}
 
   <section class="card">
-    <h3>${words.length} Vokabeln</h3>
+    <h3>${count} ${count === 1 ? 'Vokabel' : 'Vokabeln'}</h3>
+    ${user && count ? '<p class="muted small-text legend">Stand aus dem Test: <span class="status gruen">gekonnt</span> <span class="status gelb">unsicher</span> <span class="status rot">nicht gekonnt</span></p>' : ''}
+    ${count ? `
     <table>
       ${words.map(w => `<tr>
         <td>${esc(w.deutsch)}</td>
         <td>${esc(w.englisch)}</td>
         <td>${statusMap[w.id] ? `<span class="status ${statusMap[w.id]}">${statusLabel[statusMap[w.id]]}</span>` : ''}</td>
-        <td>${isOwner ? `<button class="danger small" data-del="${w.id}">✕</button>` : ''}</td>
+        <td>${isOwner ? `<button class="danger small" data-del="${w.id}" aria-label="Vokabel löschen">✕</button>` : ''}</td>
       </tr>`).join('')}
-    </table>
-  </section>`;
+    </table>` : ''}
+  </section>
+
+  ${isOwner ? `
+  <section class="card">
+    <details>
+      <summary>Einstellungen des Lernsets</summary>
+      <div class="stack">
+        <label class="check"><input type="checkbox" id="pub" ${set.is_public ? 'checked' : ''}> Öffentlich: andere können es ansehen und kopieren</label>
+        <div class="row">
+          <button id="rename" class="secondary">Umbenennen</button>
+          <button id="delset" class="danger">Lernset löschen</button>
+        </div>
+      </div>
+    </details>
+  </section>` : ''}`;
 
   if (isOwner) {
     document.getElementById('pub').onchange = async e => {
@@ -256,7 +273,9 @@ async function viewSet(id) {
         deutsch: f.get('deutsch').trim(),
         englisch: f.get('englisch').trim(),
       });
-      if (error) alert(error.message); else route();
+      if (error) return alert(error.message);
+      await route();
+      document.querySelector('#addWord [name=deutsch]')?.focus();
     };
     document.getElementById('bulk').onsubmit = async e => {
       e.preventDefault();

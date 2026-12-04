@@ -286,6 +286,41 @@ summary:hover { color: var(--accent-hover); }
 .best { font-size: 0.9rem; color: var(--text-muted); margin: 0.75rem 0 0; }
 .best .new { color: var(--ok); font-weight: 650; }
 
+/* ---------- Lernset-Ansicht: Lernmodi und Vokabelformular ---------- */
+.modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.6rem;
+}
+.mode {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.85rem 0.95rem;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  text-decoration: none;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.mode:hover { border-color: var(--accent); background: var(--surface-2); color: var(--text); }
+.mode strong { font-size: 1rem; font-weight: 650; color: var(--accent); }
+.mode span { font-size: 0.85rem; color: var(--text-muted); }
+
+.add-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: flex-end;
+  margin-bottom: 0.5rem;
+}
+.field { display: flex; flex-direction: column; gap: 0.25rem; flex: 1; min-width: 150px; }
+.field span { font-size: 0.85rem; color: var(--text-muted); font-weight: 550; }
+.field small { font-weight: 400; }
+.check { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; }
+.legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 0 0 0.5rem; }
+
 /* ---------- Test: Ergebnis und Status ---------- */
 .warn { color: var(--warn); font-weight: 600; }
 .result-grid {
